@@ -102,6 +102,14 @@ def extract_login_reference(current_url: str, html_body: str, fallback: Optional
     raise SiiException("SII_RECIPIENT_AUTH_REFERENCE_MISSING", "Could not extract AUT2000 reference from login page.")
 
 
+def compact_page_excerpt(html_body: str, max_len: int = 260) -> str:
+    soup = BeautifulSoup(html_body or "", "lxml")
+    for tag in soup(["script", "style"]):
+        tag.decompose()
+    text = " ".join(soup.get_text(" ", strip=True).split())
+    return text[:max_len]
+
+
 def parse_recipient_table(html_body: str) -> Dict[str, str]:
     soup = BeautifulSoup(html_body, "lxml")
     data: Dict[str, str] = {}
@@ -218,6 +226,7 @@ class SiiRecipientClient:
             pass
 
     async def authenticate_if_needed(self, client: httpx.AsyncClient, response: httpx.Response, entry_url: str) -> httpx.Response:
+        self.log(f"[recipient-bridge] Entry URL response: {response.url}.")
         if not is_certificate_auth_page(str(response.url), response.text):
             self.log("[recipient-bridge] Already authenticated against SII.")
             return response
@@ -225,10 +234,17 @@ class SiiRecipientClient:
         self.log("[recipient-bridge] AUT2000 certificate login detected.")
         reference = extract_login_reference(str(response.url), response.text, fallback=entry_url)
         login_url = f"{CERT_AUTH_URL}?{reference}"
-        await client.post(login_url, data={"referencia": reference}, headers={"Referer": str(response.url)})
-        retry = await client.get(entry_url, headers={"Referer": login_url})
+        self.log(f"[recipient-bridge] AUT2000 reference: {reference}.")
+        login_response = await client.post(login_url, data={"referencia": reference}, headers={"Referer": str(response.url)})
+        self.log(f"[recipient-bridge] AUT2000 POST response URL: {login_response.url}.")
+        retry = await client.get(entry_url, headers={"Referer": str(login_response.url)})
+        self.log(f"[recipient-bridge] Retry URL response: {retry.url}.")
         if is_certificate_auth_page(str(retry.url), retry.text):
-            raise SiiException("SII_RECIPIENT_CERTIFICATE_AUTH_FAILED", "AUT2000 rejected the certificate or kept the session on the login page.")
+            excerpt = compact_page_excerpt(retry.text)
+            raise SiiException(
+                "SII_RECIPIENT_CERTIFICATE_AUTH_FAILED",
+                f"AUT2000 rejected the certificate or kept the session on the login page. Final URL: {retry.url}. Excerpt: {excerpt}",
+            )
         return retry
 
     async def lookup(self, recipient_rut: str) -> Dict[str, Optional[str]]:
