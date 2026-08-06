@@ -165,3 +165,188 @@ def test_blocked_certificate_post_keeps_the_blocked_error_code():
             assert raised.value.code == "SII_RECIPIENT_REQUEST_BLOCKED"
 
     asyncio.run(scenario())
+
+
+RESULT_HTML = """
+<table><tr><td>Rut</td><td>78202703-4</td></tr>
+<tr><td>Mail de contacto</td><td>receiver@example.cl</td></tr></table>
+"""
+
+
+def test_transient_login_loop_retries_once_with_a_fresh_client(monkeypatch):
+    bridge = bridge_without_pfx()
+    clients = []
+    attempts = []
+
+    def create_client():
+        attempt = len(clients) + 1
+        attempts.append(attempt)
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path
+            if request.url.host == "www.sii.cl":
+                return httpx.Response(200, request=request, text="ok")
+            if path == "/cvc_cgi/dte/ce_consulta_rut" and request.method == "GET":
+                if attempt == 1:
+                    return httpx.Response(
+                        200,
+                        request=request,
+                        text=LOGIN_HTML,
+                        headers={"set-cookie": "stale=secret-value; Domain=.sii.cl; Path=/"},
+                    )
+                return httpx.Response(200, request=request, text=LOGIN_HTML)
+            if path == "/cgi_AUT2000/CAutInicio.cgi":
+                if attempt == 1:
+                    assert request.headers.get("cookie") == "stale=secret-value"
+                    return httpx.Response(200, request=request, text=LOGIN_HTML)
+                assert "stale" not in request.headers.get("cookie", "")
+                return httpx.Response(200, request=request, text=LOOKUP_HTML)
+            if path == "/cvc_cgi/dte/ce_consulta_rut" and request.method == "POST":
+                return httpx.Response(200, request=request, text=RESULT_HTML)
+            raise AssertionError(f"unexpected request: {request.method} {request.url}")
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=True)
+        clients.append(client)
+        return client
+
+    monkeypatch.setattr(bridge, "_create_client", create_client)
+
+    async def no_wait(_seconds):
+        return None
+
+    monkeypatch.setattr("src.sii.asyncio.sleep", no_wait)
+    result = asyncio.run(bridge.lookup("78202703-4"))
+
+    assert result["email"] == "receiver@example.cl"
+    assert attempts == [1, 2]
+    assert all(client.is_closed for client in clients)
+    assert "secret-value" not in "\n".join(bridge.logs)
+
+
+def test_explicit_rejection_stops_after_one_client(monkeypatch):
+    bridge = bridge_without_pfx()
+    created = 0
+
+    def create_client():
+        nonlocal created
+        created += 1
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.host == "www.sii.cl":
+                return httpx.Response(200, request=request, text="ok")
+            if request.url.path == "/cvc_cgi/dte/ce_consulta_rut":
+                return httpx.Response(200, request=request, text=LOGIN_HTML)
+            return httpx.Response(200, request=request, text=REJECTED_HTML)
+
+        return httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=True)
+
+    monkeypatch.setattr(bridge, "_create_client", create_client)
+
+    with pytest.raises(SiiException) as raised:
+        asyncio.run(bridge.lookup("78202703-4"))
+
+    assert created == 1
+    assert raised.value.code == "SII_RECIPIENT_CERTIFICATE_AUTH_FAILED"
+    assert raised.value.details == {
+        "auth_reason": "CERTIFICATE_REJECTED",
+        "attempts": "1",
+        "final_url": "https://herculesr.sii.cl/cgi_AUT2000/CAutInicio.cgi",
+    }
+
+
+def test_two_session_failures_exhaust_exactly_two_clients(monkeypatch):
+    bridge = bridge_without_pfx()
+    created = 0
+
+    def create_client():
+        nonlocal created
+        created += 1
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.host == "www.sii.cl":
+                return httpx.Response(200, request=request, text="ok")
+            return httpx.Response(200, request=request, text=LOGIN_HTML)
+
+        return httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=True)
+
+    monkeypatch.setattr(bridge, "_create_client", create_client)
+
+    async def no_wait(_seconds):
+        return None
+
+    monkeypatch.setattr("src.sii.asyncio.sleep", no_wait)
+
+    with pytest.raises(SiiException) as raised:
+        asyncio.run(bridge.lookup("78202703-4"))
+
+    assert created == 2
+    assert raised.value.details["auth_reason"] == "SESSION_NOT_ESTABLISHED"
+    assert raised.value.details["attempts"] == "2"
+
+
+@pytest.mark.parametrize("exception_type", [httpx.ConnectError, httpx.ReadTimeout])
+def test_transport_failure_during_authentication_retries_once(monkeypatch, exception_type):
+    bridge = bridge_without_pfx()
+    created = 0
+
+    def create_client():
+        nonlocal created
+        created += 1
+        attempt = created
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.host == "www.sii.cl":
+                return httpx.Response(200, request=request, text="ok")
+            if attempt == 1:
+                raise exception_type("temporary", request=request)
+            if request.method == "GET":
+                return httpx.Response(200, request=request, text=LOOKUP_HTML)
+            return httpx.Response(200, request=request, text=RESULT_HTML)
+
+        return httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=True)
+
+    monkeypatch.setattr(bridge, "_create_client", create_client)
+
+    async def no_wait(_seconds):
+        return None
+
+    monkeypatch.setattr("src.sii.asyncio.sleep", no_wait)
+    result = asyncio.run(bridge.lookup("78202703-4"))
+
+    assert created == 2
+    assert result["email"] == "receiver@example.cl"
+
+
+@pytest.mark.parametrize("retryable_status", [429, 503])
+def test_retryable_aut2000_status_retries_once(monkeypatch, retryable_status):
+    bridge = bridge_without_pfx()
+    created = 0
+
+    def create_client():
+        nonlocal created
+        created += 1
+        attempt = created
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.host == "www.sii.cl":
+                return httpx.Response(200, request=request, text="ok")
+            if request.url.path == "/cvc_cgi/dte/ce_consulta_rut" and request.method == "GET":
+                return httpx.Response(200, request=request, text=LOGIN_HTML)
+            if request.url.path == "/cgi_AUT2000/CAutInicio.cgi" and attempt == 1:
+                return httpx.Response(retryable_status, request=request, text="temporary")
+            if request.url.path == "/cgi_AUT2000/CAutInicio.cgi":
+                return httpx.Response(200, request=request, text=LOOKUP_HTML)
+            return httpx.Response(200, request=request, text=RESULT_HTML)
+
+        return httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=True)
+
+    monkeypatch.setattr(bridge, "_create_client", create_client)
+
+    async def no_wait(_seconds):
+        return None
+
+    monkeypatch.setattr("src.sii.asyncio.sleep", no_wait)
+    result = asyncio.run(bridge.lookup("78202703-4"))
+
+    assert created == 2
+    assert result["email"] == "receiver@example.cl"

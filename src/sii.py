@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import hashlib
 import os
@@ -17,6 +18,8 @@ from cryptography.hazmat.primitives.serialization import pkcs12
 from src.config import settings
 
 CERT_AUTH_URL = "https://herculesr.sii.cl/cgi_AUT2000/CAutInicio.cgi"
+MAX_AUTH_ATTEMPTS = 2
+AUTH_RETRY_BACKOFF_SECONDS = 0.5
 USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 EMAIL_RE = re.compile(r"[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}", re.IGNORECASE)
 
@@ -372,56 +375,113 @@ class SiiRecipientClient:
             return probe
         raise AuthenticationAttemptError(probe_classification.reason, probe_classification.final_url)
 
+    async def _submit_lookup(
+        self,
+        client: httpx.AsyncClient,
+        response: httpx.Response,
+        rut_body: str,
+        rut_dv: str,
+        normalized_rut: str,
+    ) -> Dict[str, Optional[str]]:
+        if is_blocked_sii_page(response.text):
+            support_id = extract_support_id(response.text)
+            raise SiiException(
+                "SII_RECIPIENT_REQUEST_BLOCKED",
+                f"SII blocked the lookup page. Support ID: {support_id or 'unknown'}",
+            )
+
+        soup = BeautifulSoup(response.text, "lxml")
+        form = soup.find("form")
+        fields = {}
+        if form:
+            for input_el in form.find_all(["input", "select", "textarea"]):
+                name = input_el.get("name")
+                if name:
+                    fields[name] = input_el.get("value", "")
+            action = form.get("action") or settings.SII_LOOKUP_URL
+            method = (form.get("method") or "POST").upper()
+        else:
+            action = settings.SII_LOOKUP_URL
+            method = "POST"
+
+        fields["RUT_EMP"] = rut_body
+        fields["DV_EMP"] = rut_dv
+        fields["ACEPTAR"] = fields.get("ACEPTAR") or "Consultar"
+        action_url = urllib.parse.urljoin(str(response.url), action)
+        self.log(f"[recipient-bridge] Submitting lookup form to {sanitize_url(action_url)}.")
+
+        if method == "GET":
+            result = await client.get(action_url, params=fields, headers={"Referer": str(response.url)})
+        else:
+            result = await client.post(action_url, data=fields, headers={"Referer": str(response.url)})
+
+        if is_blocked_sii_page(result.text):
+            support_id = extract_support_id(result.text)
+            raise SiiException(
+                "SII_RECIPIENT_REQUEST_BLOCKED",
+                f"SII blocked the lookup result. Support ID: {support_id or 'unknown'}",
+            )
+
+        details = parse_recipient_table(result.text)
+        details["raw_hash"] = hashlib.sha256(result.text.encode("utf-8", errors="replace")).hexdigest()
+        details.setdefault("rut", normalized_rut)
+        if details.get("email"):
+            self.log(f"[recipient-bridge] Mailbox found for {normalized_rut}: {details['email']}.")
+        else:
+            self.log(f"[recipient-bridge] Mailbox not found for {normalized_rut}.")
+        return details
+
     async def lookup(self, recipient_rut: str) -> Dict[str, Optional[str]]:
         rut_body, rut_dv = clean_rut(recipient_rut)
         normalized_rut = f"{rut_body}-{rut_dv}"
         entry_url = settings.SII_LOOKUP_URL
         self.log(f"[recipient-bridge] Looking up recipient mailbox for {normalized_rut}.")
 
-        async with self._create_client() as client:
-            await self.warmup(client)
-            response = await client.get(entry_url, headers={"Referer": "https://www.sii.cl/"})
-            response = await self.authenticate_if_needed(client, response, entry_url, attempt=1)
+        for attempt in range(1, MAX_AUTH_ATTEMPTS + 1):
+            try:
+                async with self._create_client() as client:
+                    try:
+                        await self.warmup(client)
+                        entry_response = await client.get(
+                            entry_url,
+                            headers={"Referer": "https://www.sii.cl/"},
+                        )
+                        authenticated_response = await self.authenticate_if_needed(
+                            client,
+                            entry_response,
+                            entry_url,
+                            attempt,
+                        )
+                    except (httpx.TimeoutException, httpx.TransportError) as exc:
+                        self.log(
+                            f"[recipient-bridge] auth_attempt={attempt} "
+                            f"outcome={AuthReason.TRANSIENT_AUT2000.value} "
+                            f"transport={type(exc).__name__}"
+                        )
+                        raise AuthenticationAttemptError(AuthReason.TRANSIENT_AUT2000, entry_url) from exc
 
-            if is_blocked_sii_page(response.text):
-                support_id = extract_support_id(response.text)
-                raise SiiException("SII_RECIPIENT_REQUEST_BLOCKED", f"SII blocked the lookup page. Support ID: {support_id or 'unknown'}")
+                    return await self._submit_lookup(
+                        client,
+                        authenticated_response,
+                        rut_body,
+                        rut_dv,
+                        normalized_rut,
+                    )
+            except AuthenticationAttemptError as exc:
+                self.log(
+                    f"[recipient-bridge] auth_attempt={attempt} outcome={exc.reason.value} "
+                    f"url={exc.final_url}"
+                )
+                if not exc.retryable or attempt == MAX_AUTH_ATTEMPTS:
+                    raise SiiException(
+                        "SII_RECIPIENT_CERTIFICATE_AUTH_FAILED",
+                        "AUT2000 certificate authentication failed.",
+                        details={
+                            "auth_reason": exc.reason.value,
+                            "attempts": str(attempt),
+                            "final_url": exc.final_url,
+                        },
+                    ) from exc
+                await asyncio.sleep(AUTH_RETRY_BACKOFF_SECONDS)
 
-            soup = BeautifulSoup(response.text, "lxml")
-            form = soup.find("form")
-            fields = {}
-            if form:
-                for input_el in form.find_all(["input", "select", "textarea"]):
-                    name = input_el.get("name")
-                    if name:
-                        fields[name] = input_el.get("value", "")
-                action = form.get("action") or entry_url
-                method = (form.get("method") or "POST").upper()
-            else:
-                action = entry_url
-                method = "POST"
-
-            fields["RUT_EMP"] = rut_body
-            fields["DV_EMP"] = rut_dv
-            fields["ACEPTAR"] = fields.get("ACEPTAR") or "Consultar"
-            action_url = urllib.parse.urljoin(str(response.url), action)
-            self.log(f"[recipient-bridge] Submitting lookup form to {action_url}.")
-
-            if method == "GET":
-                result = await client.get(action_url, params=fields, headers={"Referer": str(response.url)})
-            else:
-                result = await client.post(action_url, data=fields, headers={"Referer": str(response.url)})
-
-            if is_blocked_sii_page(result.text):
-                support_id = extract_support_id(result.text)
-                raise SiiException("SII_RECIPIENT_REQUEST_BLOCKED", f"SII blocked the lookup result. Support ID: {support_id or 'unknown'}")
-
-            details = parse_recipient_table(result.text)
-            raw_hash = hashlib.sha256(result.text.encode("utf-8", errors="replace")).hexdigest()
-            details["raw_hash"] = raw_hash
-            details.setdefault("rut", normalized_rut)
-            if details.get("email"):
-                self.log(f"[recipient-bridge] Mailbox found for {normalized_rut}: {details['email']}.")
-            else:
-                self.log(f"[recipient-bridge] Mailbox not found for {normalized_rut}.")
-            return details
+        raise RuntimeError("authentication attempt loop exhausted unexpectedly")
