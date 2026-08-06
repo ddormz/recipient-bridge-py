@@ -56,6 +56,7 @@ async def lookup_recipient(request: RecipientLookupRequest):
             error_code=exc.code,
             message=exc.message,
             trace=client.logs if client else [],
+            details=exc.details or None,
         )
     except Exception as exc:
         return RecipientLookupResponse(
@@ -70,4 +71,3 @@ async def lookup_recipient(request: RecipientLookupRequest):
 
 if __name__ == "__main__":
     uvicorn.run("src.main:app", host=settings.HOST, port=settings.PORT, reload=True)
-

@@ -1,8 +1,10 @@
+from unittest.mock import AsyncMock, patch
+
 from fastapi.testclient import TestClient
 
 from src.config import settings
 from src.main import app
-from src.sii import clean_rut, parse_recipient_table
+from src.sii import SiiException, clean_rut, parse_recipient_table
 
 client = TestClient(app)
 
@@ -41,6 +43,43 @@ def test_valid_token_invalid_pfx():
     assert payload["success"] is False
     assert payload["status"] == "ERROR"
     assert payload["error_code"] == "SII_RECIPIENT_PFX_DECRYPTION_FAILED"
+
+
+def test_lookup_propagates_compatible_authentication_error_details():
+    error = SiiException(
+        "SII_RECIPIENT_CERTIFICATE_AUTH_FAILED",
+        "AUT2000 certificate authentication failed.",
+        details={
+            "auth_reason": "SESSION_NOT_ESTABLISHED",
+            "attempts": "2",
+            "final_url": "https://zeusr.sii.cl/AUT2000/InicioAutenticacion/IngresoCertificado.html",
+        },
+    )
+    with patch("src.main.SiiRecipientClient") as client_class:
+        client_class.return_value.lookup = AsyncMock(side_effect=error)
+        client_class.return_value.logs = [
+            "[recipient-bridge] auth_attempt=2 outcome=SESSION_NOT_ESTABLISHED"
+        ]
+        response = client.post(
+            "/api/v1/recipients/lookup",
+            json={
+                "pfx_base64": "ignored-by-patched-client",
+                "pfx_password": "not-returned",
+                "recipient_rut": "78202703-4",
+            },
+            headers={"Authorization": f"Bearer {settings.API_BEARER_TOKEN}"},
+        )
+
+    payload = response.json()
+    assert payload["error_code"] == "SII_RECIPIENT_CERTIFICATE_AUTH_FAILED"
+    assert payload["details"] == {
+        "auth_reason": "SESSION_NOT_ESTABLISHED",
+        "attempts": "2",
+        "final_url": "https://zeusr.sii.cl/AUT2000/InicioAutenticacion/IngresoCertificado.html",
+    }
+    serialized = response.text
+    assert "not-returned" not in serialized
+    assert "ignored-by-patched-client" not in serialized
 
 
 def test_clean_rut():

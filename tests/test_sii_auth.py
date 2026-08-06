@@ -221,6 +221,10 @@ def test_transient_login_loop_retries_once_with_a_fresh_client(monkeypatch):
     assert attempts == [1, 2]
     assert all(client.is_closed for client in clients)
     assert "secret-value" not in "\n".join(bridge.logs)
+    trace = "\n".join(bridge.logs)
+    assert "?" not in trace
+    assert "SESSION_NOT_ESTABLISHED" in trace
+    assert "auth_attempt=1" in trace
 
 
 def test_explicit_rejection_stops_after_one_client(monkeypatch):
