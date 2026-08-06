@@ -307,27 +307,70 @@ class SiiRecipientClient:
         except Exception:
             pass
 
-    async def authenticate_if_needed(self, client: httpx.AsyncClient, response: httpx.Response, entry_url: str) -> httpx.Response:
-        self.log(f"[recipient-bridge] Entry URL response: {response.url}.")
-        if not is_certificate_auth_page(str(response.url), response.text):
-            self.log("[recipient-bridge] Already authenticated against SII.")
+    async def authenticate_if_needed(
+        self,
+        client: httpx.AsyncClient,
+        response: httpx.Response,
+        entry_url: str,
+        attempt: int,
+    ) -> httpx.Response:
+        self.log(
+            f"[recipient-bridge] auth_attempt={attempt} phase=entry "
+            f"status={response.status_code} redirects={sanitized_redirect_chain(response)}"
+        )
+        if is_blocked_sii_page(response.text):
+            support_id = extract_support_id(response.text)
+            raise SiiException(
+                "SII_RECIPIENT_REQUEST_BLOCKED",
+                f"SII blocked authentication entry. Support ID: {support_id or 'unknown'}",
+            )
+        if is_recipient_lookup_page(response.text):
             return response
+        if not is_certificate_auth_page(str(response.url), response.text):
+            raise AuthenticationAttemptError(AuthReason.TRANSIENT_AUT2000, str(response.url))
 
-        self.log("[recipient-bridge] AUT2000 certificate login detected.")
         reference = extract_login_reference(str(response.url), response.text, fallback=entry_url)
         login_url = f"{CERT_AUTH_URL}?{reference}"
-        self.log(f"[recipient-bridge] AUT2000 reference: {reference}.")
-        login_response = await client.post(login_url, data={"referencia": reference}, headers={"Referer": str(response.url)})
-        self.log(f"[recipient-bridge] AUT2000 POST response URL: {login_response.url}.")
-        retry = await client.get(entry_url, headers={"Referer": str(login_response.url)})
-        self.log(f"[recipient-bridge] Retry URL response: {retry.url}.")
-        if is_certificate_auth_page(str(retry.url), retry.text):
-            excerpt = compact_page_excerpt(retry.text)
+        login_response = await client.post(
+            login_url,
+            data={"referencia": reference},
+            headers={"Referer": str(response.url)},
+        )
+        classification = classify_aut2000_response(login_response)
+        self.log(
+            f"[recipient-bridge] auth_attempt={attempt} phase=certificate_post "
+            f"status={login_response.status_code} redirects={sanitized_redirect_chain(login_response)} "
+            f"outcome={classification.reason.value}"
+        )
+        if classification.reason is AuthReason.REQUEST_BLOCKED:
+            support_id = extract_support_id(login_response.text)
             raise SiiException(
-                "SII_RECIPIENT_CERTIFICATE_AUTH_FAILED",
-                f"AUT2000 rejected the certificate or kept the session on the login page. Final URL: {retry.url}. Excerpt: {excerpt}",
+                "SII_RECIPIENT_REQUEST_BLOCKED",
+                f"SII blocked certificate authentication. Support ID: {support_id or 'unknown'}",
             )
-        return retry
+        if classification.reason is AuthReason.CERTIFICATE_REJECTED:
+            raise AuthenticationAttemptError(classification.reason, classification.final_url)
+        if classification.reason is AuthReason.AUTHENTICATED:
+            return login_response
+        if classification.reason is AuthReason.TRANSIENT_AUT2000:
+            raise AuthenticationAttemptError(classification.reason, classification.final_url)
+
+        probe = await client.get(entry_url, headers={"Referer": str(login_response.url)})
+        probe_classification = classify_aut2000_response(probe)
+        self.log(
+            f"[recipient-bridge] auth_attempt={attempt} phase=session_probe "
+            f"status={probe.status_code} redirects={sanitized_redirect_chain(probe)} "
+            f"outcome={probe_classification.reason.value}"
+        )
+        if probe_classification.reason is AuthReason.REQUEST_BLOCKED:
+            support_id = extract_support_id(probe.text)
+            raise SiiException(
+                "SII_RECIPIENT_REQUEST_BLOCKED",
+                f"SII blocked authentication verification. Support ID: {support_id or 'unknown'}",
+            )
+        if probe_classification.reason is AuthReason.AUTHENTICATED:
+            return probe
+        raise AuthenticationAttemptError(probe_classification.reason, probe_classification.final_url)
 
     async def lookup(self, recipient_rut: str) -> Dict[str, Optional[str]]:
         rut_body, rut_dv = clean_rut(recipient_rut)
@@ -338,7 +381,7 @@ class SiiRecipientClient:
         async with self._create_client() as client:
             await self.warmup(client)
             response = await client.get(entry_url, headers={"Referer": "https://www.sii.cl/"})
-            response = await self.authenticate_if_needed(client, response, entry_url)
+            response = await self.authenticate_if_needed(client, response, entry_url, attempt=1)
 
             if is_blocked_sii_page(response.text):
                 support_id = extract_support_id(response.text)

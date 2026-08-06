@@ -10,6 +10,7 @@ from src.sii import (
     sanitize_url,
     sanitized_redirect_chain,
 )
+from src.sii import AuthenticationAttemptError, SiiRecipientClient
 
 
 LOGIN_HTML = """
@@ -80,3 +81,87 @@ def test_redirect_chain_is_complete_and_sanitized():
 
 def test_sii_exception_defaults_to_empty_details():
     assert SiiException("CODE", "message").details == {}
+
+
+def bridge_without_pfx() -> SiiRecipientClient:
+    bridge = object.__new__(SiiRecipientClient)
+    bridge.logs = []
+    bridge.cert_file = None
+    bridge.key_file = None
+    return bridge
+
+
+def test_certificate_post_can_authenticate_without_an_extra_probe():
+    bridge = bridge_without_pfx()
+
+    async def scenario():
+        async def handler(request: httpx.Request) -> httpx.Response:
+            assert request.method == "POST"
+            return httpx.Response(200, request=request, text=LOOKUP_HTML)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            login = response(
+                200,
+                "https://zeusr.sii.cl/AUT2000/InicioAutenticacion/IngresoCertificado.html?https://palena.sii.cl/cvc_cgi/dte/ce_consulta_rut",
+                LOGIN_HTML,
+            )
+            result = await bridge.authenticate_if_needed(
+                client,
+                login,
+                "https://palena.sii.cl/cvc_cgi/dte/ce_consulta_rut",
+                attempt=1,
+            )
+            assert "RUT_EMP" in result.text
+
+    asyncio.run(scenario())
+
+
+def test_explicit_certificate_rejection_is_not_marked_retryable():
+    bridge = bridge_without_pfx()
+
+    async def scenario():
+        async def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, request=request, text=REJECTED_HTML)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            login = response(
+                200,
+                "https://zeusr.sii.cl/AUT2000/InicioAutenticacion/IngresoCertificado.html?https://palena.sii.cl/cvc_cgi/dte/ce_consulta_rut",
+                LOGIN_HTML,
+            )
+            with pytest.raises(AuthenticationAttemptError) as raised:
+                await bridge.authenticate_if_needed(
+                    client,
+                    login,
+                    "https://palena.sii.cl/cvc_cgi/dte/ce_consulta_rut",
+                    attempt=1,
+                )
+            assert raised.value.reason is AuthReason.CERTIFICATE_REJECTED
+            assert raised.value.retryable is False
+
+    asyncio.run(scenario())
+
+
+def test_blocked_certificate_post_keeps_the_blocked_error_code():
+    bridge = bridge_without_pfx()
+
+    async def scenario():
+        async def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, request=request, text=BLOCKED_HTML)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            login = response(
+                200,
+                "https://zeusr.sii.cl/AUT2000/InicioAutenticacion/IngresoCertificado.html?https://palena.sii.cl/cvc_cgi/dte/ce_consulta_rut",
+                LOGIN_HTML,
+            )
+            with pytest.raises(SiiException) as raised:
+                await bridge.authenticate_if_needed(
+                    client,
+                    login,
+                    "https://palena.sii.cl/cvc_cgi/dte/ce_consulta_rut",
+                    attempt=1,
+                )
+            assert raised.value.code == "SII_RECIPIENT_REQUEST_BLOCKED"
+
+    asyncio.run(scenario())
