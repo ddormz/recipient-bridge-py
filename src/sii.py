@@ -5,6 +5,8 @@ import re
 import ssl
 import tempfile
 import urllib.parse
+from dataclasses import dataclass
+from enum import Enum
 from typing import Dict, List, Optional, Tuple
 
 import httpx
@@ -19,11 +21,59 @@ USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTM
 EMAIL_RE = re.compile(r"[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}", re.IGNORECASE)
 
 
+class AuthReason(str, Enum):
+    AUTHENTICATED = "AUTHENTICATED"
+    CERTIFICATE_REJECTED = "CERTIFICATE_REJECTED"
+    TRANSIENT_AUT2000 = "TRANSIENT_AUT2000"
+    SESSION_NOT_ESTABLISHED = "SESSION_NOT_ESTABLISHED"
+    REQUEST_BLOCKED = "REQUEST_BLOCKED"
+
+
+@dataclass(frozen=True)
+class AuthClassification:
+    reason: AuthReason
+    final_url: str
+
+
+class AuthenticationAttemptError(Exception):
+    def __init__(self, reason: AuthReason, final_url: str):
+        super().__init__(reason.value)
+        self.reason = reason
+        self.final_url = sanitize_url(final_url)
+
+    @property
+    def retryable(self) -> bool:
+        return self.reason in {
+            AuthReason.TRANSIENT_AUT2000,
+            AuthReason.SESSION_NOT_ESTABLISHED,
+        }
+
+
 class SiiException(Exception):
-    def __init__(self, code: str, message: str):
+    def __init__(self, code: str, message: str, details: Optional[Dict[str, str]] = None):
         super().__init__(f"{code}: {message}")
         self.code = code
         self.message = message
+        self.details = details or {}
+
+
+def sanitize_url(url: str) -> str:
+    parsed = urllib.parse.urlsplit(str(url))
+    hostname = parsed.hostname or ""
+    host = f"[{hostname}]" if ":" in hostname else hostname
+    if parsed.port is not None:
+        host = f"{host}:{parsed.port}"
+    return urllib.parse.urlunsplit((parsed.scheme, host, parsed.path, "", ""))
+
+
+def sanitized_redirect_chain(response: httpx.Response) -> str:
+    return " -> ".join(sanitize_url(str(item.url)) for item in [*response.history, response])
+
+
+def is_recipient_lookup_page(html_body: str) -> bool:
+    soup = BeautifulSoup(html_body or "", "lxml")
+    names = {element.get("name") for element in soup.find_all(["input", "select", "textarea"])}
+    return {"RUT_EMP", "DV_EMP"}.issubset(names)
 
 
 def clean_rut(rut: str) -> Tuple[str, str]:
@@ -108,6 +158,38 @@ def compact_page_excerpt(html_body: str, max_len: int = 260) -> str:
         tag.decompose()
     text = " ".join(soup.get_text(" ", strip=True).split())
     return text[:max_len]
+
+
+CERTIFICATE_REJECTION_MARKERS = (
+    "certificado digital invalido",
+    "certificado digital inválido",
+    "certificado digital que usted ha seleccionado para identificarse fue revocado",
+    "certificado digital que usted ha seleccionado para identificarse se encuentra vencido",
+    "el que ingreso se encuentra vencido",
+    "el que ingresó se encuentra vencido",
+    "debe autenticarse con clave tributaria",
+)
+
+
+def classify_aut2000_response(response: httpx.Response) -> AuthClassification:
+    final_url = sanitize_url(str(response.url))
+    chain = [*response.history, response]
+    if any(is_blocked_sii_page(item.text) for item in chain):
+        return AuthClassification(AuthReason.REQUEST_BLOCKED, final_url)
+    if any(item.status_code == 429 or item.status_code >= 500 for item in chain):
+        return AuthClassification(AuthReason.TRANSIENT_AUT2000, final_url)
+    visible_texts = [normalize_label(compact_page_excerpt(item.text, max_len=2000)) for item in chain]
+    if any(
+        normalize_label(marker) in visible_text
+        for visible_text in visible_texts
+        for marker in CERTIFICATE_REJECTION_MARKERS
+    ):
+        return AuthClassification(AuthReason.CERTIFICATE_REJECTED, final_url)
+    if is_recipient_lookup_page(response.text):
+        return AuthClassification(AuthReason.AUTHENTICATED, final_url)
+    if is_certificate_auth_page(str(response.url), response.text):
+        return AuthClassification(AuthReason.SESSION_NOT_ESTABLISHED, final_url)
+    return AuthClassification(AuthReason.TRANSIENT_AUT2000, final_url)
 
 
 def parse_recipient_table(html_body: str) -> Dict[str, str]:
