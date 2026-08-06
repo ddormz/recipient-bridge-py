@@ -452,7 +452,7 @@ class SiiRecipientClient:
                             entry_url,
                             attempt,
                         )
-                    except (httpx.TimeoutException, httpx.TransportError) as exc:
+                    except httpx.RequestError as exc:
                         self.log(
                             f"[recipient-bridge] auth_attempt={attempt} "
                             f"outcome={AuthReason.TRANSIENT_AUT2000.value} "

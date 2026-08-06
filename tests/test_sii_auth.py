@@ -321,6 +321,153 @@ def test_transport_failure_during_authentication_retries_once(monkeypatch, excep
     assert result["email"] == "receiver@example.cl"
 
 
+@pytest.mark.parametrize("exception_type", [httpx.TooManyRedirects, httpx.DecodingError])
+def test_request_error_during_authentication_retries_with_a_fresh_client(
+    monkeypatch,
+    exception_type,
+):
+    bridge = bridge_without_pfx()
+    clients = []
+    backoffs = []
+
+    def create_client():
+        attempt = len(clients) + 1
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.host == "www.sii.cl":
+                return httpx.Response(200, request=request, text="ok")
+            if attempt == 1:
+                raise exception_type("temporary authentication failure", request=request)
+            if request.method == "GET":
+                return httpx.Response(200, request=request, text=LOOKUP_HTML)
+            return httpx.Response(200, request=request, text=RESULT_HTML)
+
+        client = httpx.AsyncClient(
+            transport=httpx.MockTransport(handler),
+            follow_redirects=True,
+        )
+        clients.append(client)
+        return client
+
+    async def record_backoff(seconds):
+        backoffs.append(seconds)
+
+    monkeypatch.setattr(bridge, "_create_client", create_client)
+    monkeypatch.setattr("src.sii.asyncio.sleep", record_backoff)
+
+    result = asyncio.run(bridge.lookup("78202703-4"))
+
+    assert result["email"] == "receiver@example.cl"
+    assert len(clients) == 2
+    assert clients[0] is not clients[1]
+    assert all(client.is_closed for client in clients)
+    assert backoffs == [0.5]
+
+
+@pytest.mark.parametrize("exception_type", [httpx.TooManyRedirects, httpx.DecodingError])
+def test_repeated_request_error_returns_compatible_authentication_error(
+    monkeypatch,
+    exception_type,
+):
+    bridge = bridge_without_pfx()
+    clients = []
+    backoffs = []
+
+    def create_client():
+        async def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.host == "www.sii.cl":
+                return httpx.Response(200, request=request, text="ok")
+            raise exception_type("temporary authentication failure", request=request)
+
+        client = httpx.AsyncClient(
+            transport=httpx.MockTransport(handler),
+            follow_redirects=True,
+        )
+        clients.append(client)
+        return client
+
+    async def record_backoff(seconds):
+        backoffs.append(seconds)
+
+    monkeypatch.setattr(bridge, "_create_client", create_client)
+    monkeypatch.setattr("src.sii.asyncio.sleep", record_backoff)
+
+    with pytest.raises(SiiException) as raised:
+        asyncio.run(bridge.lookup("78202703-4"))
+
+    assert len(clients) == 2
+    assert clients[0] is not clients[1]
+    assert all(client.is_closed for client in clients)
+    assert backoffs == [0.5]
+    assert raised.value.code == "SII_RECIPIENT_CERTIFICATE_AUTH_FAILED"
+    assert raised.value.details == {
+        "auth_reason": "TRANSIENT_AUT2000",
+        "attempts": "2",
+        "final_url": "https://palena.sii.cl/cvc_cgi/dte/ce_consulta_rut",
+    }
+
+
+def test_blocked_entry_stops_coordinator_without_retry_or_backoff(monkeypatch):
+    bridge = bridge_without_pfx()
+    clients = []
+    backoffs = []
+
+    def create_client():
+        async def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.host == "www.sii.cl":
+                return httpx.Response(200, request=request, text="ok")
+            return httpx.Response(200, request=request, text=BLOCKED_HTML)
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        clients.append(client)
+        return client
+
+    async def record_backoff(seconds):
+        backoffs.append(seconds)
+
+    monkeypatch.setattr(bridge, "_create_client", create_client)
+    monkeypatch.setattr("src.sii.asyncio.sleep", record_backoff)
+
+    with pytest.raises(SiiException) as raised:
+        asyncio.run(bridge.lookup("78202703-4"))
+
+    assert raised.value.code == "SII_RECIPIENT_REQUEST_BLOCKED"
+    assert len(clients) == 1
+    assert clients[0].is_closed
+    assert backoffs == []
+
+
+def test_submit_lookup_connect_error_does_not_retry_authentication(monkeypatch):
+    bridge = bridge_without_pfx()
+    clients = []
+    backoffs = []
+
+    def create_client():
+        async def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.host == "www.sii.cl":
+                return httpx.Response(200, request=request, text="ok")
+            if request.method == "GET":
+                return httpx.Response(200, request=request, text=LOOKUP_HTML)
+            raise httpx.ConnectError("lookup submission failed", request=request)
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        clients.append(client)
+        return client
+
+    async def record_backoff(seconds):
+        backoffs.append(seconds)
+
+    monkeypatch.setattr(bridge, "_create_client", create_client)
+    monkeypatch.setattr("src.sii.asyncio.sleep", record_backoff)
+
+    with pytest.raises(httpx.ConnectError, match="lookup submission failed"):
+        asyncio.run(bridge.lookup("78202703-4"))
+
+    assert len(clients) == 1
+    assert clients[0].is_closed
+    assert backoffs == []
+
+
 @pytest.mark.parametrize("retryable_status", [429, 503])
 def test_retryable_aut2000_status_retries_once(monkeypatch, retryable_status):
     bridge = bridge_without_pfx()
