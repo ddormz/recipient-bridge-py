@@ -82,6 +82,73 @@ def test_lookup_propagates_compatible_authentication_error_details():
     assert "ignored-by-patched-client" not in serialized
 
 
+def test_lookup_filters_and_sanitizes_authentication_error_details():
+    error = SiiException(
+        "SII_RECIPIENT_CERTIFICATE_AUTH_FAILED",
+        "AUT2000 certificate authentication failed.",
+        details={
+            "auth_reason": "SESSION_NOT_ESTABLISHED",
+            "attempts": "2",
+            "final_url": "https://user:secret@zeusr.sii.cl/AUT2000?referencia=secret#fragment",
+            "cookie": "session=secret-cookie",
+            "pfx_base64": "secret-pfx-base64",
+            "pfx_password": "secret-password",
+            "clave": "secret-clave",
+            "certificate_html": "<input value='secret-certificate'>",
+        },
+    )
+    with patch("src.main.SiiRecipientClient") as client_class:
+        client_class.return_value.lookup = AsyncMock(side_effect=error)
+        client_class.return_value.logs = []
+        response = client.post(
+            "/api/v1/recipients/lookup",
+            json={
+                "pfx_base64": "ignored-by-patched-client",
+                "pfx_password": "not-returned",
+                "recipient_rut": "78202703-4",
+            },
+            headers={"Authorization": f"Bearer {settings.API_BEARER_TOKEN}"},
+        )
+
+    payload = response.json()
+    assert payload["error_code"] == "SII_RECIPIENT_CERTIFICATE_AUTH_FAILED"
+    assert payload["details"] == {
+        "auth_reason": "SESSION_NOT_ESTABLISHED",
+        "attempts": "2",
+        "final_url": "https://zeusr.sii.cl/AUT2000",
+    }
+    serialized = response.text
+    assert "secret-cookie" not in serialized
+    assert "secret-pfx-base64" not in serialized
+    assert "secret-password" not in serialized
+    assert "secret-clave" not in serialized
+    assert "secret-certificate" not in serialized
+    assert "referencia=secret" not in serialized
+
+
+def test_lookup_does_not_propagate_details_for_other_error_codes():
+    error = SiiException(
+        "SII_RECIPIENT_REQUEST_BLOCKED",
+        "SII blocked the request.",
+        details={"cookie": "session=secret-cookie"},
+    )
+    with patch("src.main.SiiRecipientClient") as client_class:
+        client_class.return_value.lookup = AsyncMock(side_effect=error)
+        client_class.return_value.logs = []
+        response = client.post(
+            "/api/v1/recipients/lookup",
+            json={
+                "pfx_base64": "ignored-by-patched-client",
+                "pfx_password": "not-returned",
+                "recipient_rut": "78202703-4",
+            },
+            headers={"Authorization": f"Bearer {settings.API_BEARER_TOKEN}"},
+        )
+
+    assert response.json()["details"] is None
+    assert "secret-cookie" not in response.text
+
+
 def test_clean_rut():
     assert clean_rut("78.202.703-4") == ("78202703", "4")
     assert clean_rut("10.127.442-k") == ("10127442", "K")

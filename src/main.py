@@ -4,13 +4,27 @@ from fastapi import Depends, FastAPI
 from src.auth import verify_token
 from src.config import settings
 from src.schemas import RecipientLookupRequest, RecipientLookupResponse
-from src.sii import SiiException, SiiRecipientClient, format_rut
+from src.sii import SiiException, SiiRecipientClient, format_rut, sanitize_url
 
 app = FastAPI(
     title="Recipient Mailbox Bridge Python Microservice",
     description="Internal microservice for querying SII DTE recipient mailbox/contact email using client certificate authentication.",
     version="1.0.0",
 )
+
+
+def safe_error_details(exc: SiiException):
+    if exc.code != "SII_RECIPIENT_CERTIFICATE_AUTH_FAILED":
+        return None
+
+    details = {
+        key: exc.details[key]
+        for key in ("auth_reason", "attempts", "final_url")
+        if key in exc.details
+    }
+    if "final_url" in details:
+        details["final_url"] = sanitize_url(details["final_url"])
+    return details or None
 
 
 @app.get("/health")
@@ -56,7 +70,7 @@ async def lookup_recipient(request: RecipientLookupRequest):
             error_code=exc.code,
             message=exc.message,
             trace=client.logs if client else [],
-            details=exc.details or None,
+            details=safe_error_details(exc),
         )
     except Exception as exc:
         return RecipientLookupResponse(
